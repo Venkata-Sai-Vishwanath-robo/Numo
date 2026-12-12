@@ -73,6 +73,10 @@ import com.electricdreams.numo.payment.PaymentIntentFactory
 import com.electricdreams.numo.payment.PaymentTabManager
 import com.electricdreams.numo.payment.PaymentWebhookDispatcher
 import com.electricdreams.numo.payment.card.CardAmountResolver
+import com.electricdreams.numo.payment.card.CardTapDetector
+import com.electricdreams.numo.payment.card.CardTapResult
+import com.electricdreams.numo.payment.card.DebugCardTapDetector
+import com.electricdreams.numo.payment.card.NfcCardTapDetector
 import com.electricdreams.numo.payment.card.StripeCardSettings
 import com.electricdreams.numo.payment.card.StripeTerminalManager
 import com.electricdreams.numo.ui.animation.NfcPaymentAnimationView
@@ -133,6 +137,17 @@ class PaymentRequestActivity : AppCompatActivity() {
     private lateinit var cardMessageText: TextView
     private var cardAmount: CardAmountResolver.CardAmount? = null
     private var cardJob: Job? = null
+
+    // One-tap prototype: notices a bank card while the Cashu tag is emulated.
+    private val oneTapListener = CardTapDetector.Listener { result ->
+        runOnUiThread { onOneTapCardDetected(result) }
+    }
+    private val cardTapDetectors: List<CardTapDetector> = if (BuildConfig.ONE_TAP_EXPERIMENT) {
+        listOf(NfcCardTapDetector(oneTapListener), DebugCardTapDetector(oneTapListener))
+    } else {
+        emptyList()
+    }
+    private var oneTapHandoffStartedAt = 0L
 
     /** True while the phone is reading a card, when it must not also emulate a payment tag. */
     private var isCardCollecting = false
@@ -642,7 +657,8 @@ class PaymentRequestActivity : AppCompatActivity() {
                     
                     // Mute the active polling loop to prevent Apple Pay popups on iPhones.
                     // NOTE: enableReaderMode disables HCE, so we can only suppress polling on Android 15+.
-                    if (android.os.Build.VERSION.SDK_INT >= 35) {
+                    // The one-tap prototype needs polling to notice cards, so it keeps it on.
+                    if (android.os.Build.VERSION.SDK_INT >= 35 && !BuildConfig.ONE_TAP_EXPERIMENT) {
                         nfcAdapter.setDiscoveryTechnology(
                             this,
                             NfcAdapter.FLAG_READER_DISABLE,
@@ -662,10 +678,31 @@ class PaymentRequestActivity : AppCompatActivity() {
                 startService(serviceIntent)
                 setupNdefPayment()
             }
+            cardTapDetectors.forEach { it.start(this) }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (cardTapDetectors.any { it.onNewIntent(intent) }) return
+    }
+
+    /** One-tap prototype: a tag was found while polling; hand a payment card to Stripe. */
+    private fun onOneTapCardDetected(result: CardTapResult) {
+        Log.i(TAG, "ONE_TAP detected: $result collecting=$isCardCollecting outcome=$hasTerminalOutcome")
+        val label = if (result.isPaymentCard) "Card detected" else "Not a payment card"
+        Toast.makeText(
+            this,
+            "$label in ${result.identifyMillis} ms (${result.techList.joinToString()})",
+            Toast.LENGTH_SHORT,
+        ).show()
+        if (!result.isPaymentCard || isCardCollecting || hasTerminalOutcome) return
+        oneTapHandoffStartedAt = android.os.SystemClock.elapsedRealtime()
+        startCardPayment()
+    }
+
     override fun onPause() {
+        cardTapDetectors.forEach { it.stop(this) }
         clearPendingHceReadyListener()
         maybeParkCardSurfaceCoverOnPause()
         try {
@@ -1886,6 +1923,11 @@ class PaymentRequestActivity : AppCompatActivity() {
 
     /** Marks that Stripe's Tap to Pay Activity is launching over checkout. */
     private fun onCardCollectionStarting() {
+        if (oneTapHandoffStartedAt != 0L) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - oneTapHandoffStartedAt
+            Log.i(TAG, "ONE_TAP handoff: Stripe collection starting ${elapsed} ms after detection")
+            oneTapHandoffStartedAt = 0L
+        }
         if (hasTerminalOutcome) return
         isCardTapScreenLaunched = true
     }

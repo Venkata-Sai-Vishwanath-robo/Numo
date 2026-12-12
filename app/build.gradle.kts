@@ -16,6 +16,8 @@ android {
         targetSdk = 36
         versionCode = providers.gradleProperty("numoVersionCode").orElse("25").get().toInt()
         versionName = providers.gradleProperty("numoVersionName").orElse("1.9").get()
+        // Prototype: detect a bank card tap during checkout and hand off to Tap to Pay.
+        buildConfigField("boolean", "ONE_TAP_EXPERIMENT", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -34,6 +36,7 @@ android {
         debug {
             enableUnitTestCoverage = true
             enableAndroidTestCoverage = true
+            buildConfigField("boolean", "ONE_TAP_EXPERIMENT", "true")
         }
         create("play") {
             initWith(getByName("release"))
@@ -49,6 +52,7 @@ android {
             versionNameSuffix = "-livecards"
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"
+            buildConfigField("boolean", "ONE_TAP_EXPERIMENT", "true")
         }
     }
 
