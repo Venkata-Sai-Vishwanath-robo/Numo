@@ -47,7 +47,13 @@ data class CardTapResult(
     /** Time from the tag intent arriving to the PPSE answer, in milliseconds. */
     val identifyMillis: Long,
     val ppseStatusWord: String?,
-)
+    /** The discovered tag, kept so an experiment can act on it; null for the debug trigger. */
+    val tag: Tag? = null,
+) {
+    override fun toString(): String =
+        "CardTapResult(isPaymentCard=$isPaymentCard, techList=$techList, " +
+            "identifyMillis=$identifyMillis, ppseStatusWord=$ppseStatusWord)"
+}
 
 /** Pure helpers for the EMV PPSE check, kept apart so they can be unit tested. */
 object EmvPpse {
@@ -160,6 +166,7 @@ class NfcCardTapDetector(
             techList = techs,
             identifyMillis = clock() - arrivedAt,
             ppseStatusWord = EmvPpse.statusWord(response),
+            tag = tag,
         )
         Log.i(TAG, "ONE_TAP identify: $result")
         listener.onCardTapped(result)

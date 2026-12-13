@@ -18,6 +18,8 @@ android {
         versionName = providers.gradleProperty("numoVersionName").orElse("1.9").get()
         // Prototype: detect a bank card tap during checkout and hand off to Tap to Pay.
         buildConfigField("boolean", "ONE_TAP_EXPERIMENT", "false")
+        // Experiment: imitate Stripe's reader after detection instead of starting Stripe.
+        buildConfigField("boolean", "ONE_TAP_SIMULATE_HANDOFF", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -37,6 +39,7 @@ android {
             enableUnitTestCoverage = true
             enableAndroidTestCoverage = true
             buildConfigField("boolean", "ONE_TAP_EXPERIMENT", "true")
+            buildConfigField("boolean", "ONE_TAP_SIMULATE_HANDOFF", "true")
         }
         create("play") {
             initWith(getByName("release"))

@@ -77,6 +77,7 @@ import com.electricdreams.numo.payment.card.CardTapDetector
 import com.electricdreams.numo.payment.card.CardTapResult
 import com.electricdreams.numo.payment.card.DebugCardTapDetector
 import com.electricdreams.numo.payment.card.NfcCardTapDetector
+import com.electricdreams.numo.payment.card.ReaderHandoffProbe
 import com.electricdreams.numo.payment.card.StripeCardSettings
 import com.electricdreams.numo.payment.card.StripeTerminalManager
 import com.electricdreams.numo.ui.animation.NfcPaymentAnimationView
@@ -148,6 +149,8 @@ class PaymentRequestActivity : AppCompatActivity() {
         emptyList()
     }
     private var oneTapHandoffStartedAt = 0L
+    private val handoffProbe by lazy { ReaderHandoffProbe(this, ::onHandoffProbeFinished) }
+    private var probeCooldownUntil = 0L
 
     /** True while the phone is reading a card, when it must not also emulate a payment tag. */
     private var isCardCollecting = false
@@ -697,11 +700,36 @@ class PaymentRequestActivity : AppCompatActivity() {
             Toast.LENGTH_SHORT,
         ).show()
         if (!result.isPaymentCard || isCardCollecting || hasTerminalOutcome) return
+        if (BuildConfig.ONE_TAP_SIMULATE_HANDOFF) {
+            val tag = result.tag ?: return
+            if (handoffProbe.isRunning) return
+            // The card is usually still on the phone right after a run; don't start another.
+            if (android.os.SystemClock.elapsedRealtime() < probeCooldownUntil) return
+            Toast.makeText(this, "Keep holding the card…", Toast.LENGTH_SHORT).show()
+            handoffProbe.run(tag)
+            return
+        }
         oneTapHandoffStartedAt = android.os.SystemClock.elapsedRealtime()
         startCardPayment()
     }
 
+    /** Experiment result: did a card held through the hand-off reach the new reader? */
+    private fun onHandoffProbeFinished(outcome: ReaderHandoffProbe.Outcome) {
+        val message = when (outcome.phase) {
+            ReaderHandoffProbe.Phase.PLAIN ->
+                "HELD CARD READ without lifting, ${outcome.millis} ms (PPSE ${outcome.ppseStatusWord})"
+            ReaderHandoffProbe.Phase.AFTER_IGNORE ->
+                "HELD CARD READ after ignore(), ${outcome.millis} ms (PPSE ${outcome.ppseStatusWord})"
+            ReaderHandoffProbe.Phase.NOT_READ ->
+                "Held card NOT read (ignore accepted=${outcome.ignoreAccepted}). Lift the card."
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        probeCooldownUntil = android.os.SystemClock.elapsedRealtime() + PROBE_COOLDOWN_MS
+        if (!isFinishing) cardTapDetectors.forEach { it.start(this) }
+    }
+
     override fun onPause() {
+        if (BuildConfig.ONE_TAP_SIMULATE_HANDOFF) handoffProbe.cancel()
         cardTapDetectors.forEach { it.stop(this) }
         clearPendingHceReadyListener()
         maybeParkCardSurfaceCoverOnPause()
@@ -3247,6 +3275,7 @@ class PaymentRequestActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "PaymentRequestActivity"
         private const val DISABLED_ALPHA = 0.38f
+        private const val PROBE_COOLDOWN_MS = 4_000L
         private const val NFC_HINT_ALPHA = 1f
         private const val NFC_HINT_TEXT_SP = 18f
         private const val NFC_HINT_GAP_DP = 24f
