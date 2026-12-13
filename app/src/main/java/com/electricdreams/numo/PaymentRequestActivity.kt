@@ -77,6 +77,7 @@ import com.electricdreams.numo.payment.card.CardTapDetector
 import com.electricdreams.numo.payment.card.CardTapResult
 import com.electricdreams.numo.payment.card.DebugCardTapDetector
 import com.electricdreams.numo.payment.card.NfcCardTapDetector
+import com.electricdreams.numo.payment.card.OneTapHandoff
 import com.electricdreams.numo.payment.card.ReaderHandoffProbe
 import com.electricdreams.numo.payment.card.StripeCardSettings
 import com.electricdreams.numo.payment.card.StripeTerminalManager
@@ -148,7 +149,9 @@ class PaymentRequestActivity : AppCompatActivity() {
     } else {
         emptyList()
     }
-    private var oneTapHandoffStartedAt = 0L
+    private val oneTapHandoff by lazy { OneTapHandoff(applicationContext) }
+    /** Connects Stripe's reader when checkout opens, so a card tap starts reading sooner. */
+    private var readerPrewarmJob: Job? = null
     private val handoffProbe by lazy { ReaderHandoffProbe(this, ::onHandoffProbeFinished) }
     private var probeCooldownUntil = 0L
 
@@ -660,8 +663,8 @@ class PaymentRequestActivity : AppCompatActivity() {
                     
                     // Mute the active polling loop to prevent Apple Pay popups on iPhones.
                     // NOTE: enableReaderMode disables HCE, so we can only suppress polling on Android 15+.
-                    // The one-tap prototype needs polling to notice cards, so it keeps it on.
-                    if (android.os.Build.VERSION.SDK_INT >= 35 && !BuildConfig.ONE_TAP_EXPERIMENT) {
+                    // One tap needs polling to notice cards, so it keeps it on while active.
+                    if (android.os.Build.VERSION.SDK_INT >= 35 && !isOneTapActive()) {
                         nfcAdapter.setDiscoveryTechnology(
                             this,
                             NfcAdapter.FLAG_READER_DISABLE,
@@ -681,7 +684,42 @@ class PaymentRequestActivity : AppCompatActivity() {
                 startService(serviceIntent)
                 setupNdefPayment()
             }
-            cardTapDetectors.forEach { it.start(this) }
+            if (isOneTapActive()) {
+                cardTapDetectors.forEach { it.start(this) }
+                prewarmCardReader()
+            }
+        }
+    }
+
+    /**
+     * One tap runs only when a card could actually be taken: card payments set up, or the
+     * debug build that imitates Stripe's reader. Otherwise polling stays off as before.
+     */
+    private fun isOneTapActive(): Boolean = BuildConfig.ONE_TAP_EXPERIMENT &&
+        (BuildConfig.ONE_TAP_SIMULATE_HANDOFF || StripeCardSettings.getInstance(this).isReady())
+
+    /** Connects the Tap to Pay reader in the background, once per checkout. */
+    private fun prewarmCardReader() {
+        if (readerPrewarmJob != null || BuildConfig.ONE_TAP_SIMULATE_HANDOFF) return
+        val settings = StripeCardSettings.getInstance(this)
+        if (!settings.isReady()) return
+        val config = settings.loadConfig() ?: return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        readerPrewarmJob = StripeTerminalManager.paymentScope.launch {
+            val startedAt = SystemClock.elapsedRealtime()
+            try {
+                StripeTerminalManager.ensureReaderConnected(this@PaymentRequestActivity, config)
+                Log.i(TAG, "ONE_TAP prewarm: reader ready in ${SystemClock.elapsedRealtime() - startedAt} ms")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A failed pre-warm is retried by the card payment itself.
+                Log.w(TAG, "ONE_TAP prewarm: reader connection failed: ${e.message}", e)
+            }
         }
     }
 
@@ -709,7 +747,7 @@ class PaymentRequestActivity : AppCompatActivity() {
             handoffProbe.run(tag)
             return
         }
-        oneTapHandoffStartedAt = android.os.SystemClock.elapsedRealtime()
+        oneTapHandoff.begin(result.tag)
         startCardPayment()
     }
 
@@ -733,6 +771,7 @@ class PaymentRequestActivity : AppCompatActivity() {
         cardTapDetectors.forEach { it.stop(this) }
         clearPendingHceReadyListener()
         maybeParkCardSurfaceCoverOnPause()
+        if (isCardTapScreenLaunched && isCardCollecting) oneTapHandoff.onStripeTookForeground()
         try {
             val nfcAdapter = NfcAdapter.getDefaultAdapter(this)
             if (nfcAdapter != null) {
@@ -1865,6 +1904,8 @@ class PaymentRequestActivity : AppCompatActivity() {
         cardJob = StripeTerminalManager.paymentScope.launchPaymentOperation {
             showCardBusy()
             try {
+                // Never connect twice at once: let a pre-warm that is still running finish.
+                readerPrewarmJob?.join()
                 StripeTerminalManager.ensureReaderConnected(this@PaymentRequestActivity, config)
                 val paymentIntent = StripeTerminalManager.collectPayment(
                     context = this@PaymentRequestActivity,
@@ -1951,11 +1992,7 @@ class PaymentRequestActivity : AppCompatActivity() {
 
     /** Marks that Stripe's Tap to Pay Activity is launching over checkout. */
     private fun onCardCollectionStarting() {
-        if (oneTapHandoffStartedAt != 0L) {
-            val elapsed = android.os.SystemClock.elapsedRealtime() - oneTapHandoffStartedAt
-            Log.i(TAG, "ONE_TAP handoff: Stripe collection starting ${elapsed} ms after detection")
-            oneTapHandoffStartedAt = 0L
-        }
+        oneTapHandoff.onStripeScreenStarting()
         if (hasTerminalOutcome) return
         isCardTapScreenLaunched = true
     }
@@ -1990,6 +2027,8 @@ class PaymentRequestActivity : AppCompatActivity() {
      */
     private fun showCardConfirming() {
         if (hasTerminalOutcome) return
+        // Tap to Pay with real cards needs developer options off, so timings go on screen.
+        oneTapHandoff.onCardRead()?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
         isCardConfirming = true
         isCardSurfaceCovered = false
 
@@ -2010,6 +2049,7 @@ class PaymentRequestActivity : AppCompatActivity() {
      * what happened. [showRetry] is false for problems another tap cannot fix.
      */
     private fun showCardIdle(message: String, showRetry: Boolean, needsStatusCheck: Boolean = false) {
+        oneTapHandoff.clear()
         isCardTapScreenLaunched = false
         if (isCardConfirming || isCardSurfaceCovered) {
             isCardConfirming = false
@@ -2361,6 +2401,7 @@ class PaymentRequestActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        oneTapHandoff.clear()
         cancelCardCollection()
         clearPendingHceReadyListener()
         cancelNfcSafetyTimeout()
